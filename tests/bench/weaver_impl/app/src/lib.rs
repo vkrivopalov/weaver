@@ -30,7 +30,7 @@ fn _run_server() -> Result<(), String> {
     server
         .get("/health", HandlerFn::new(health_endpoint))
         .unwrap();
-    server.into_fiber().start().unwrap().join().unwrap();
+    server.into_fiber().unwrap().start().unwrap().join().unwrap();
     Ok(())
 }
 

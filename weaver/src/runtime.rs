@@ -109,6 +109,76 @@ impl hyper::rt::Write for TarantoolAsyncIO {
     }
 }
 
-unsafe fn uninit_as_u8_slice(buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+pub(crate) unsafe fn uninit_as_u8_slice(buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
     std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len())
 }
+
+// TLS support
+#[cfg(feature = "tls")]
+mod tls_io {
+    use super::*;
+    use crate::tls::TlsStream;
+
+    pin_project! {
+        /// Hyper-compatible I/O adapter for TLS streams.
+        pub struct TarantoolTlsIO {
+            #[pin]
+            stream: TlsStream,
+        }
+    }
+
+    impl TarantoolTlsIO {
+        pub fn new(stream: TlsStream) -> Self {
+            Self { stream }
+        }
+    }
+
+    impl hyper::rt::Read for TarantoolTlsIO {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            let len = match AsyncRead::poll_read(self.project().stream, cx, unsafe {
+                uninit_as_u8_slice(buf.as_mut())
+            }) {
+                Poll::Ready(Ok(len)) => len,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+
+            unsafe {
+                buf.advance(len);
+            }
+
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for TarantoolTlsIO {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            AsyncWrite::poll_write(self.project().stream, cx, buf)
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            AsyncWrite::poll_flush(self.project().stream, cx)
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            AsyncWrite::poll_close(self.project().stream, cx)
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+pub use tls_io::TarantoolTlsIO;

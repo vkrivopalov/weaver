@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
+    convert::TryFrom,
     future::Future,
+    net::TcpListener as StdTcpListener,
     ops::{Deref, DerefMut},
+    os::unix::io::IntoRawFd,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -24,6 +27,15 @@ use crate::{
     runtime::{TarantoolAsyncIO, TarantoolHyperExecutor},
     utils::SmallMap,
 };
+#[cfg(feature = "tls")]
+use crate::{
+    runtime::TarantoolTlsIO,
+    tls::{TlsAcceptor, TlsConfig},
+};
+#[cfg(feature = "tls")]
+use tarantool::coio::CoIOListener;
+#[cfg(feature = "tls")]
+use tarantool::ffi::tarantool as ffi;
 use http::StatusCode;
 
 #[derive(Debug, Clone, Builder, Default)]
@@ -34,6 +46,10 @@ pub struct ServerConfig {
     /// If not provided, default name with host and port will be used.
     #[builder(default)]
     pub name: Option<String>,
+    /// Optional TLS configuration. If set, server uses HTTPS.
+    #[cfg(feature = "tls")]
+    #[builder(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 #[derive(Debug, Clone, Builder)]
@@ -102,58 +118,165 @@ impl Server {
     }
 
     pub fn defer(self) -> Result<(), Error> {
-        self.into_fiber()
+        self.into_fiber()?
             .defer_non_joinable()
             .map_err(|err| Error::InitFailed(format!("failed to create main fiber: {err}")))?;
 
         Ok(())
     }
 
-    pub fn into_fiber(self) -> fiber::Builder<impl FnOnce() -> std::result::Result<(), Error>> {
-        let bind = self.cfg.bind;
+    /// Convert the server into a fiber that runs the main accept loop.
+    ///
+    /// Returns a `Result` because TLS configuration is validated at this point.
+    pub fn into_fiber(
+        self,
+    ) -> Result<fiber::Builder<impl FnOnce() -> std::result::Result<(), Error>>, Error> {
+        let bind = self.cfg.bind.clone();
         let fiber_name = self.name;
+
+        // Build TLS acceptor if configured
+        #[cfg(feature = "tls")]
+        let tls_acceptor = match &self.cfg.tls {
+            Some(tls_config) => Some(
+                TlsAcceptor::new(tls_config)
+                    .map_err(|e| Error::TlsError(format!("TLS setup failed: {e}")))?,
+            ),
+            None => None,
+        };
 
         let processor = ServerProcessor {
             state: Rc::new(ServerState {
                 router: self.router,
                 server_name: fiber_name.clone(),
             }),
+            #[cfg(feature = "tls")]
+            tls_acceptor,
         };
 
-        fiber::Builder::new()
+        #[cfg(feature = "tls")]
+        let protocol = if processor.tls_acceptor.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        #[cfg(not(feature = "tls"))]
+        let protocol = "http";
+
+        #[cfg(feature = "tls")]
+        let is_tls = processor.tls_acceptor.is_some();
+        #[cfg(not(feature = "tls"))]
+        let is_tls = false;
+
+        Ok(fiber::Builder::new()
             .name(&fiber_name)
             .func_async(async move {
-                let listener = TcpListener::bind(&bind.host, bind.port).map_err(|err| {
-                    Error::InitFailed(format!("failed to bind to needed address: {err}"))
-                })?;
-                info!(
-                    "Server bind to address {}:{} successfully",
-                    bind.host, bind.port
-                );
-
-                loop {
-                    let stream = listener
-                        .accept()
-                        .await
-                        .map_err(|err| Error::ConnectionError(err.to_string()))?;
-
-                    debug!("Server accepted new connection");
-                    let processor = processor.clone();
-                    fiber::Builder::new()
-                        .name(&fiber_name)
-                        .func_async(async move {
-                            if let Err(err) = processor.process_single_stream(stream).await {
-                                error!("Failure during single connection stream processing: {err}")
-                            }
-                        })
-                        .defer_non_joinable()
-                        .map_err(|err| {
-                            Error::ConnectionError(format!(
-                                "unable to spawn fiber for connection handle: {err}"
-                            ))
-                        })?;
+                if is_tls {
+                    // TLS mode: use CoIOListener for access to raw fd
+                    #[cfg(feature = "tls")]
+                    {
+                        Self::run_tls_accept_loop(processor, bind, &fiber_name, protocol).await
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    unreachable!()
+                } else {
+                    // Plain HTTP mode: use async TcpListener
+                    Self::run_http_accept_loop(processor, bind, &fiber_name, protocol).await
                 }
-            })
+            }))
+    }
+
+    /// Run the accept loop for plain HTTP connections.
+    async fn run_http_accept_loop(
+        processor: ServerProcessor,
+        bind: BindParams,
+        fiber_name: &str,
+        protocol: &str,
+    ) -> Result<(), Error> {
+        let listener = TcpListener::bind(&bind.host, bind.port).map_err(|err| {
+            Error::InitFailed(format!("failed to bind to needed address: {err}"))
+        })?;
+        info!(
+            "Server listening on {protocol}://{}:{}",
+            bind.host, bind.port
+        );
+
+        loop {
+            let stream = listener
+                .accept()
+                .await
+                .map_err(|err| Error::ConnectionError(err.to_string()))?;
+
+            debug!("Server accepted new connection");
+            let processor = processor.clone();
+            let name = fiber_name.to_string();
+            fiber::Builder::new()
+                .name(&name)
+                .func_async(async move {
+                    if let Err(err) = processor.process_http_stream(stream).await {
+                        error!("Failure during connection processing: {err}")
+                    }
+                })
+                .defer_non_joinable()
+                .map_err(|err| {
+                    Error::ConnectionError(format!(
+                        "unable to spawn fiber for connection handle: {err}"
+                    ))
+                })?;
+        }
+    }
+
+    /// Run the accept loop for TLS connections.
+    #[cfg(feature = "tls")]
+    async fn run_tls_accept_loop(
+        processor: ServerProcessor,
+        bind: BindParams,
+        fiber_name: &str,
+        protocol: &str,
+    ) -> Result<(), Error> {
+        // Use std TcpListener wrapped in CoIOListener to get access to raw fd
+        let addr = format!("{}:{}", bind.host, bind.port);
+        let std_listener = StdTcpListener::bind(&addr).map_err(|err| {
+            Error::InitFailed(format!("failed to bind to {addr}: {err}"))
+        })?;
+        let coio_listener = CoIOListener::try_from(std_listener).map_err(|err| {
+            Error::InitFailed(format!("failed to create CoIO listener: {err}"))
+        })?;
+
+        info!(
+            "Server listening on {protocol}://{}:{}",
+            bind.host, bind.port
+        );
+
+        loop {
+            // Accept connection - this yields the fiber when waiting
+            let coio_stream = coio_listener.accept().map_err(|err| {
+                Error::ConnectionError(format!("accept failed: {err}"))
+            })?;
+
+            // Extract the raw fd (this consumes CoIOStream, preventing double-close)
+            let fd = coio_stream.into_raw_fd();
+
+            debug!("Server accepted new TLS connection (fd={})", fd);
+            let processor = processor.clone();
+            let name = fiber_name.to_string();
+            fiber::Builder::new()
+                .name(&name)
+                .func_async(async move {
+                    if let Err(err) = processor.process_tls_connection(fd).await {
+                        error!("Failure during TLS connection processing: {err}");
+                        // Ensure fd is closed on error
+                        unsafe { ffi::coio_close(fd) };
+                    }
+                })
+                .defer_non_joinable()
+                .map_err(|err| {
+                    // Close fd if we failed to spawn the fiber
+                    unsafe { ffi::coio_close(fd) };
+                    Error::ConnectionError(format!(
+                        "unable to spawn fiber for TLS connection: {err}"
+                    ))
+                })?;
+        }
     }
 
     /// Take ownership of the current server instance.
@@ -283,11 +406,37 @@ impl Server {
 #[derive(Clone)]
 struct ServerProcessor {
     state: Rc<ServerState>,
+    #[cfg(feature = "tls")]
+    tls_acceptor: Option<TlsAcceptor>,
 }
 
 impl ServerProcessor {
-    async fn process_single_stream(&self, stream: TcpStream) -> Result<(), Error> {
+    /// Process a plain HTTP connection.
+    async fn process_http_stream(&self, stream: TcpStream) -> Result<(), Error> {
         let io = TarantoolAsyncIO::new(stream);
+        self.serve_connection(io).await
+    }
+
+    /// Process a TLS connection from a raw file descriptor.
+    #[cfg(feature = "tls")]
+    async fn process_tls_connection(&self, fd: std::os::unix::io::RawFd) -> Result<(), Error> {
+        let acceptor = self.tls_acceptor.as_ref().ok_or_else(|| {
+            Error::TlsError("TLS acceptor not configured".to_string())
+        })?;
+
+        // Perform TLS handshake
+        let tls_stream = acceptor.accept(fd).map_err(|e| {
+            Error::TlsError(format!("TLS handshake failed: {e}"))
+        })?;
+
+        let io = TarantoolTlsIO::new(tls_stream);
+        self.serve_connection(io).await
+    }
+
+    async fn serve_connection<IO>(&self, io: IO) -> Result<(), Error>
+    where
+        IO: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    {
         let processor = self.clone();
 
         let service = service_fn(move |request| {
@@ -473,6 +622,8 @@ pub enum Error {
     ServeExited(String),
     #[error("unexpected error occurred with connection: {}", .0)]
     ConnectionError(String),
+    #[error("TLS error: {}", .0)]
+    TlsError(String),
     #[error("404 Not Found")]
     NotFound,
     #[error("405 Method Not Allowed")]

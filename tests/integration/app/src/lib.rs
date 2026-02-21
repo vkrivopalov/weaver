@@ -14,6 +14,7 @@ use weaver::{
 
 pub mod methods;
 pub mod middleware;
+pub mod tls_server;
 
 #[tarantool::proc]
 pub fn run_server(_input: String) -> Result<(), String> {
@@ -55,7 +56,7 @@ fn _run_server() -> Result<(), String> {
     server.group(middleware::layer::group()).unwrap();
     server.group(methods::group()).unwrap();
 
-    server.into_fiber().start().unwrap().join().unwrap();
+    server.into_fiber().unwrap().start().unwrap().join().unwrap();
     Ok(())
 }
 
@@ -138,4 +139,31 @@ async fn long_running_endpoint(
 
 async fn path_endpoint(Path(path): Path) -> Result<Json<serde_json::Value>, String> {
     Ok(Json(serde_json::json!(path)))
+}
+
+// --- TLS Server Entry Points ---
+
+fn init_logger() {
+    tarolog::set_default_logger_format(tarolog::Format::JsonTarantool(None));
+    static LOGGER: TarantoolLogger = TarantoolLogger::new();
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Debug);
+}
+
+#[tarantool::proc]
+pub fn run_tls_server(_input: String) -> Result<(), String> {
+    init_logger();
+    tls_server::run_tls_server()
+}
+
+#[tarantool::proc]
+pub fn run_mtls_server(_input: String) -> Result<(), String> {
+    init_logger();
+    tls_server::run_mtls_server()
+}
+
+#[tarantool::proc]
+pub fn run_tls_password_server(_input: String) -> Result<(), String> {
+    init_logger();
+    tls_server::run_tls_password_server()
 }

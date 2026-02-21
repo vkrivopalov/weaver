@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-tarantool = { workspace = true, features = ["picodata", "test"] }
-weaver = { workspace = true, features = ["json"] }
+tarantool = { workspace = true, features = ["picodata", "test", "network_client"] }
+weaver = { workspace = true, features = ["json", "tls"] }
 hyper = { version = "1.6", features = ["server", "http1", "http2"] }
 http-body-util = "0.1"
 tarolog = "0.2"
